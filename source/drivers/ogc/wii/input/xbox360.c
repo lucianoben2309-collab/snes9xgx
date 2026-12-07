@@ -6,6 +6,10 @@
 #define USB_CLASS_XBOX360 0xFF
 #define XBOX360_VID 0x045e
 #define XBOX360_PID 0x028e
+// Wireless: the pad talks to a USB receiver, which is the device the Wii sees
+#define XBOX360_RECEIVER_PID_MS    0x0719  // Microsoft Xbox 360 Wireless Receiver for Windows (and most clones)
+#define XBOX360_RECEIVER_PID_OLD   0x0291  // older Microsoft / Xbox 360 wireless receiver
+#define XBOX360_PRESENCE_FRAMES    120     // how often to ask the receiver if a pad is there, while none is
 #define XBOX360_TRIGGER_THRESHOLD 128
 
 static s32 deviceId = 0;
@@ -23,18 +27,90 @@ static s16 sticks[4] = { 0, 0, 0, 0 };  // -128..127: lx, ly, rx, ry
 static bool xboxButtonDown = false;
 static bool nextPlayer = false;
 
+// Wireless receiver state
+static bool isWireless = false;               // the attached device is a receiver, not a wired pad
+static volatile bool padPresent = false;      // wired: always true once attached; wireless: set by the receiver's connect event
+static volatile bool padJustConnected = false;// wireless: a pad just appeared, the LED needs setting (done from ScanPads)
+static bool needPresenceRequest = false;
+static int presenceCountdown = 0;
+
+static bool isReceiverPid(u16 pid)
+{
+	return pid == XBOX360_RECEIVER_PID_MS || pid == XBOX360_RECEIVER_PID_OLD;
+}
+
 static bool isXBOX360(usb_device_entry dev)
 {
-	return dev.vid == XBOX360_VID && dev.pid == XBOX360_PID;
+	return dev.vid == XBOX360_VID && (dev.pid == XBOX360_PID || isReceiverPid(dev.pid));
 }
 
 static bool isXBOX360Gamepad(usb_devdesc devdesc)
 {
-	return devdesc.idVendor == XBOX360_VID && devdesc.idProduct == XBOX360_PID && UsbInput_FirstEndpoint(&devdesc) == endpoint_in;
+	if (devdesc.idVendor != XBOX360_VID)
+	{
+		return false;
+	}
+	u8 ep = UsbInput_FirstEndpoint(&devdesc);
+	if (devdesc.idProduct == XBOX360_PID)
+	{
+		return ep == endpoint_in;
+	}
+	// receiver: controller 1 is the first interface; its first endpoint is the interrupt IN
+	return isReceiverPid(devdesc.idProduct) && ep != USBINPUT_NO_ENDPOINT && (ep & 0x80);
+}
+
+static void clearState(void)
+{
+	reportButtons = 0;
+	for (int i = 0; i < 4; i++)
+	{
+		reportSticks[i] = 0;
+		sticks[i] = 0;
+	}
+	UsbInputButtons_Clear(&padButtons);
+	xboxButtonDown = false;
+	nextPlayer = false;
 }
 
 static void onReport(const u8 *report, s32 length)
 {
+	if (isWireless)
+	{
+		// The receiver's own messages:
+		//   08 80 ...        a pad connected   (08 00: disconnected)
+		//   00 01 xx xx <20 byte pad report>   controller input (29 bytes in all)
+		//   anything else (00 00 = keep-alive, 00 0f = pad info) is ignored
+		if (length >= 2 && (report[0] & 0x08))
+		{
+			bool connected = (report[1] & 0x80) != 0;
+			if (connected && !padPresent)
+			{
+				padJustConnected = true;
+			}
+			if (!connected)
+			{
+				clearState();
+			}
+			padPresent = connected;
+			return;
+		}
+		if (length >= 24 && report[0] == 0x00 && report[1] == 0x01)
+		{
+			// A pad that was already connected before we started never sends the connect event
+			if (!padPresent)
+			{
+				padPresent = true;
+				padJustConnected = true;
+			}
+			report += 4;
+			length -= 4;
+		}
+		else
+		{
+			return;
+		}
+	}
+
 	// NOTE: The four startup messages have res = 3 and can be ignored
 
 	// Button layout
@@ -106,7 +182,21 @@ static UsbReader reader = { .buf = buf, .size = sizeof(buf), .onReport = &onRepo
 
 static void turnOnLED()
 {
+	if (isWireless)
+	{
+		uint8_t ATTRIBUTE_ALIGN(32) wbuf[] = { 0x00, 0x00, 0x08, (uint8_t)(0x40 + 0x06 + player), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+		USB_WriteIntrMsg(deviceId, endpoint_out, sizeof(wbuf), wbuf);
+		return;
+	}
 	uint8_t ATTRIBUTE_ALIGN(32) buf[] = { 0x01, 0x03, 0x06 + player };
+	USB_WriteIntrMsg(deviceId, endpoint_out, sizeof(buf), buf);
+}
+
+// Makes the receiver re-send its connect events (it only does so on change, so a pad
+// that connected before we started would otherwise stay invisible)
+static void requestPresence()
+{
+	uint8_t ATTRIBUTE_ALIGN(32) buf[] = { 0x08, 0x00, 0x0F, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
 	USB_WriteIntrMsg(deviceId, endpoint_out, sizeof(buf), buf);
 }
 
@@ -122,6 +212,12 @@ static void increasePlayer()
 
 void rumble(s32, u8 left, u8 right)
 {
+	if (isWireless)
+	{
+		uint8_t ATTRIBUTE_ALIGN(32) wbuf[] = { 0x00, 0x01, 0x0F, 0xC0, 0x00, left, right, 0x00, 0x00, 0x00, 0x00, 0x00 };
+		USB_WriteIntrMsg(deviceId, endpoint_out, sizeof(wbuf), wbuf);
+		return;
+	}
 	uint8_t ATTRIBUTE_ALIGN(32) buf[] = { 0x00, 0x08, 0x00, left, right, 0x00, 0x00, 0x00 };
 	USB_WriteIntrMsg(deviceId, endpoint_out, sizeof(buf), buf);
 }
@@ -133,15 +229,11 @@ static int removal_cb(int, void *usrdata)
 	{
 		UsbReader_Stop(&reader);
 		deviceId = 0;
-		reportButtons = 0;
-		for (int i = 0; i < 4; i++)
-		{
-			reportSticks[i] = 0;
-			sticks[i] = 0;
-		}
-		UsbInputButtons_Clear(&padButtons);
-		xboxButtonDown = false;
-		nextPlayer = false;
+		isWireless = false;
+		padPresent = false;
+		padJustConnected = false;
+		needPresenceRequest = false;
+		clearState();
 		UsbInput_DeferClose(fd);
 		UsbInput_Rescan();
 	}
@@ -215,10 +307,25 @@ static UsbAttachResult attach(const usb_device_entry *dev_entry, u8 dev_count)
 		}
 
 		deviceId = fd;
+		isWireless = isReceiverPid(devdesc.idProduct);
+		if (isWireless)
+		{
+			endpoint_in = UsbInput_FirstEndpoint(&devdesc);
+		}
 		wiiusb_get_description(&dev_entry[i], &devdesc);
 		USB_FreeDescriptors(&devdesc);
 		UsbReader_Bind(&reader, fd, endpoint_in);
-		turnOnLED();
+		padPresent = !isWireless;   // a wired pad is there as soon as it is plugged in
+		padJustConnected = false;
+		if (isWireless)
+		{
+			needPresenceRequest = true;
+			presenceCountdown = 0;
+		}
+		else
+		{
+			turnOnLED();
+		}
 		USB_DeviceRemovalNotifyAsync(fd, &removal_cb, (void*) fd);
 		break;
 	}
@@ -255,6 +362,22 @@ void XBOX360_ScanPads(void)
 
 	UsbReader_Start(&reader);
 
+	if (isWireless)
+	{
+		if (padJustConnected)
+		{
+			padJustConnected = false;
+			needPresenceRequest = false;
+			turnOnLED();
+		}
+		else if (!padPresent && (needPresenceRequest || --presenceCountdown <= 0))
+		{
+			needPresenceRequest = false;
+			presenceCountdown = XBOX360_PRESENCE_FRAMES;
+			requestPresence();
+		}
+	}
+
 	UsbInputButtons_Latch(&padButtons, reportButtons);
 
 	// raw 16-bit to -128..127, the same range as the other pads
@@ -286,5 +409,5 @@ s16 XBOX360_rStickY(int chan) { return XBOX360_Connected(chan) ? sticks[3] : 0; 
 
 bool XBOX360_Connected(int chan)
 {
-	return deviceId != 0 && chan == player;
+	return deviceId != 0 && padPresent && chan == player;
 }
