@@ -1,4 +1,6 @@
 #include <gccore.h>
+#include <stdio.h>
+#include <string.h>
 #include <ogc/usb.h>
 #include "xbox360.h"
 #include "usbinput.h"
@@ -9,7 +11,11 @@
 // Wireless: the pad talks to a USB receiver, which is the device the Wii sees
 #define XBOX360_RECEIVER_PID_MS    0x0719  // Microsoft Xbox 360 Wireless Receiver for Windows (and most clones)
 #define XBOX360_RECEIVER_PID_OLD   0x0291  // older Microsoft / Xbox 360 wireless receiver
+#define XBOX360_RECEIVER_PID_CLONE 0x02a9  // some third-party receivers
 #define XBOX360_PRESENCE_FRAMES    120     // how often to ask the receiver if a pad is there, while none is
+#define XBOX360_PRESENCE_TRIES     10      // unknown framing: stop asking after this many tries without any packet
+#define XBOX360_DEBUG_FILE         "sd:/xbox360_debug.txt"
+#define XBOX360_DEBUG_PACKETS      8
 #define XBOX360_TRIGGER_THRESHOLD 128
 
 static s32 deviceId = 0;
@@ -33,10 +39,20 @@ static volatile bool padPresent = false;      // wired: always true once attache
 static volatile bool padJustConnected = false;// wireless: a pad just appeared, the LED needs setting (done from ScanPads)
 static bool needPresenceRequest = false;
 static int presenceCountdown = 0;
+static int presenceTries = 0;
+static volatile bool seenPacket = false;      // any packet at all has come in from the device
+
+// Debug capture: first few distinct packets, written to the SD card by ScanPads()
+static u8 dbgPkt[XBOX360_DEBUG_PACKETS][32];
+static volatile s32 dbgLen[XBOX360_DEBUG_PACKETS];
+static volatile int dbgCount = 0;
+static int dbgFrames = 0;
+static bool dbgWritten = false;
+static u16 dbgPid = 0;
 
 static bool isReceiverPid(u16 pid)
 {
-	return pid == XBOX360_RECEIVER_PID_MS || pid == XBOX360_RECEIVER_PID_OLD;
+	return pid == XBOX360_RECEIVER_PID_MS || pid == XBOX360_RECEIVER_PID_OLD || pid == XBOX360_RECEIVER_PID_CLONE;
 }
 
 static bool isXBOX360(usb_device_entry dev)
@@ -74,41 +90,60 @@ static void clearState(void)
 
 static void onReport(const u8 *report, s32 length)
 {
-	if (isWireless)
+	seenPacket = true;
+
+	// Keep the first few distinct packets for the debug file
+	if (length > 0 && dbgCount < XBOX360_DEBUG_PACKETS)
 	{
-		// The receiver's own messages:
-		//   08 80 ...        a pad connected   (08 00: disconnected)
-		//   00 01 xx xx <20 byte pad report>   controller input (29 bytes in all)
-		//   anything else (00 00 = keep-alive, 00 0f = pad info) is ignored
-		if (length >= 2 && (report[0] & 0x08))
+		s32 n = length > 32 ? 32 : length;
+		bool same = dbgCount > 0 && dbgLen[dbgCount - 1] == length && report[0] == dbgPkt[dbgCount - 1][0] && report[1] == dbgPkt[dbgCount - 1][1];
+		if (!same)
 		{
-			bool connected = (report[1] & 0x80) != 0;
-			if (connected && !padPresent)
-			{
-				padJustConnected = true;
-			}
-			if (!connected)
-			{
-				clearState();
-			}
-			padPresent = connected;
-			return;
+			memcpy(dbgPkt[dbgCount], report, n);
+			dbgLen[dbgCount] = length;
+			dbgCount++;
 		}
-		if (length >= 24 && report[0] == 0x00 && report[1] == 0x01)
+	}
+
+	// The framing is detected from the packets themselves, not from the USB ID: some
+	// receivers show up with the wired pad's ID (045e:028e) yet still wrap their reports.
+	//   receiver connect event:   08 80 ... (connected) / 08 00 ... (disconnected), short
+	//   receiver input:           00 01 xx xx <20 byte pad report>, 29 bytes in all
+	//   wired pad / plain input:  00 14 <18 bytes>, 20 bytes in all
+	if (length >= 2 && length < 20 && (report[0] & 0x08))
+	{
+		isWireless = true;
+		bool connected = (report[1] & 0x80) != 0;
+		if (connected && !padPresent)
 		{
-			// A pad that was already connected before we started never sends the connect event
-			if (!padPresent)
-			{
-				padPresent = true;
-				padJustConnected = true;
-			}
-			report += 4;
-			length -= 4;
+			padJustConnected = true;
 		}
-		else
+		if (!connected)
 		{
-			return;
+			clearState();
 		}
+		padPresent = connected;
+		return;
+	}
+	if (length >= 24 && report[0] == 0x00 && report[1] == 0x01)
+	{
+		isWireless = true;
+		// A pad that was already connected before we started never sends the connect event
+		if (!padPresent)
+		{
+			padPresent = true;
+			padJustConnected = true;
+		}
+		report += 4;
+		length -= 4;
+	}
+	else if (length != 20)
+	{
+		return;
+	}
+	else if (!padPresent)
+	{
+		padPresent = true;
 	}
 
 	// NOTE: The four startup messages have res = 3 and can be ignored
@@ -136,7 +171,8 @@ static void onReport(const u8 *report, s32 length)
 	// RStickX=10/11,FF
 	// RStickY=12/13,FF
 
-	if (length == 20)
+	// (wireless packets are padded: 29 bytes in all, so at least 20 are left after the 4 byte header)
+	if (length >= 20)
 	{
 		u32 b = 0;
 		b |= (report[2] & 0x01) ? XBOX360_BUTTON_UP    : 0;
@@ -233,6 +269,7 @@ static int removal_cb(int, void *usrdata)
 		padPresent = false;
 		padJustConnected = false;
 		needPresenceRequest = false;
+		seenPacket = false;
 		clearState();
 		UsbInput_DeferClose(fd);
 		UsbInput_Rescan();
@@ -307,22 +344,24 @@ static UsbAttachResult attach(const usb_device_entry *dev_entry, u8 dev_count)
 		}
 
 		deviceId = fd;
+		dbgPid = devdesc.idProduct;
 		isWireless = isReceiverPid(devdesc.idProduct);
 		if (isWireless)
 		{
 			endpoint_in = UsbInput_FirstEndpoint(&devdesc);
 		}
+		seenPacket = false;
+		presenceTries = 0;
+		presenceCountdown = 0;
+		dbgCount = 0;
+		dbgFrames = 0;
+		dbgWritten = false;
 		wiiusb_get_description(&dev_entry[i], &devdesc);
 		USB_FreeDescriptors(&devdesc);
 		UsbReader_Bind(&reader, fd, endpoint_in);
 		padPresent = !isWireless;   // a wired pad is there as soon as it is plugged in
 		padJustConnected = false;
-		if (isWireless)
-		{
-			needPresenceRequest = true;
-			presenceCountdown = 0;
-		}
-		else
+		if (!isWireless)
 		{
 			turnOnLED();
 		}
@@ -345,6 +384,44 @@ static bool isAttached(void)
 
 const UsbInputDriver XBOX360_UsbDriver = { "XBOX360", &matches, &attach, &isAttached, NULL };
 
+// Writes what the device really sends, once, to sd:/xbox360_debug.txt
+static void writeDebugFile(void)
+{
+	if (dbgWritten)
+	{
+		return;
+	}
+	dbgFrames++;
+	if (dbgCount < XBOX360_DEBUG_PACKETS && dbgFrames < 900)
+	{
+		return; // keep collecting: ~15 seconds
+	}
+	dbgWritten = true;
+
+	FILE *f = fopen(XBOX360_DEBUG_FILE, "a");
+	if (!f)
+	{
+		return;
+	}
+	fprintf(f, "--- xbox360 driver attached: pid=%04x endpoint_in=%02x endpoint_out=%02x wireless=%d padPresent=%d seenPacket=%d presenceTries=%d\n",
+		dbgPid, endpoint_in, endpoint_out, isWireless, padPresent, seenPacket, presenceTries);
+	for (int i = 0; i < dbgCount; i++)
+	{
+		fprintf(f, "packet %d len=%d:", i, (int) dbgLen[i]);
+		int n = dbgLen[i] > 32 ? 32 : dbgLen[i];
+		for (int j = 0; j < n; j++)
+		{
+			fprintf(f, " %02x", dbgPkt[i][j]);
+		}
+		fprintf(f, "\n");
+	}
+	if (dbgCount == 0)
+	{
+		fprintf(f, "no packets received\n");
+	}
+	fclose(f);
+}
+
 void XBOX360_ScanPads(void)
 {
 	if (deviceId == 0)
@@ -362,21 +439,23 @@ void XBOX360_ScanPads(void)
 
 	UsbReader_Start(&reader);
 
-	if (isWireless)
+	// Wireless receiver: set the LED when a pad appears, and keep asking the receiver
+	// whether one is there until it is. For a device that has not sent anything yet
+	// (framing unknown) ask a few times too: a wired pad ignores the request.
+	bool wantPresence = isWireless ? !padPresent : (!seenPacket && presenceTries < XBOX360_PRESENCE_TRIES);
+	if (padJustConnected)
 	{
-		if (padJustConnected)
-		{
-			padJustConnected = false;
-			needPresenceRequest = false;
-			turnOnLED();
-		}
-		else if (!padPresent && (needPresenceRequest || --presenceCountdown <= 0))
-		{
-			needPresenceRequest = false;
-			presenceCountdown = XBOX360_PRESENCE_FRAMES;
-			requestPresence();
-		}
+		padJustConnected = false;
+		turnOnLED();
 	}
+	else if (wantPresence && --presenceCountdown <= 0)
+	{
+		presenceCountdown = XBOX360_PRESENCE_FRAMES;
+		presenceTries++;
+		requestPresence();
+	}
+
+	writeDebugFile();
 
 	UsbInputButtons_Latch(&padButtons, reportButtons);
 
