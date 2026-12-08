@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "usbinput.h"
 
 #define USBINPUT_MAX_ENTRIES      64   // libogc2 tracks up to 32 devices per host (HID + vendor)
@@ -183,6 +184,18 @@ void UsbInput_Scan(void)
 	if (fresh)
 	{
 		retriesLeft = USBINPUT_ATTACH_RETRIES;
+
+		// Debug: record every USB device the Wii can see (vendor/product IDs)
+		FILE *dbg = fopen("sd:/xbox360_debug.txt", "a");
+		if (dbg)
+		{
+			fprintf(dbg, "=== USB device list changed: %d device(s)\n", (int) count);
+			for (int i = 0; i < count; ++i)
+			{
+				fprintf(dbg, "device id=%08x vid=%04x pid=%04x\n", (unsigned) entries[i].device_id, (unsigned) entries[i].vid, (unsigned) entries[i].pid);
+			}
+			fclose(dbg);
+		}
 	}
 	else if (retriesLeft == 0)
 	{
